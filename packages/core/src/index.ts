@@ -5,6 +5,8 @@ import { FakeEmbeddingProvider } from './embeddings/provider.js';
 import { ingest, type IngestInput, type IngestProgress, type IngestResult } from './ingestion/pipeline.js';
 import { JobQueue } from './jobs.js';
 import { rrfFuse } from './retrieval/hybrid.js';
+import { loadOrCreateIdentity } from './p2p/identity.js';
+import { P2PNetwork, type CatalogEntry, type HelloInfo, type P2PConfig } from './p2p/network.js';
 import {
   DEFAULT_CHUNK_CONFIG,
   type ChunkConfig,
@@ -13,6 +15,7 @@ import {
   type DistributionTarget,
   type DocumentRecord,
   type JobRecord,
+  type Peer,
   type PublishPolicy,
   type QueryMode,
   type QueryResult,
@@ -29,8 +32,18 @@ export { normalize } from './ingestion/normalizer.js';
 export { chunkDocument } from './ingestion/chunker.js';
 export { JobQueue } from './jobs.js';
 export { rrfFuse } from './retrieval/hybrid.js';
+export { verifyRequest, signRequest, loadOrCreateIdentity } from './p2p/identity.js';
+export type { CatalogEntry, HelloInfo } from './p2p/network.js';
 export type { IngestInput, IngestProgress, IngestResult } from './ingestion/pipeline.js';
 export type { DocumentExport } from './storage/adapter.js';
+
+export interface P2POptions {
+  name: string;
+  selfUrl: string;
+  networkKey: string;
+  keyPath: string;
+  seeds?: string[];
+}
 
 /** Documento serializado para viajar entre instancias (vectores en base64). */
 export interface SerializedDocument {
@@ -78,6 +91,7 @@ function slugify(s: string): string {
  */
 export class RagForge {
   readonly jobs: JobQueue;
+  p2p?: P2PNetwork;
 
   private constructor(
     readonly storage: StorageAdapter,
@@ -349,7 +363,52 @@ export class RagForge {
     return col ? this.storage.listDocumentHashes(col.id) : [];
   }
 
+  // ── Red P2P ────────────────────────────────────────────────────
+
+  /** Arranca el motor P2P (gossip + sync). Requiere networkKey; si no, no se llama. */
+  startP2P(opts: P2POptions): P2PNetwork {
+    const identity = loadOrCreateIdentity(opts.keyPath);
+    const cfg: P2PConfig = {
+      identity,
+      name: opts.name,
+      selfUrl: opts.selfUrl.replace(/\/+$/, ''),
+      networkKey: opts.networkKey,
+      seeds: opts.seeds ?? [],
+    };
+    this.p2p = new P2PNetwork(this.storage, cfg, (slug, meta, docs) => {
+      this.importCollection({
+        collection: { name: meta.name, slug: meta.slug, embeddingModel: meta.embeddingModel, embeddingDim: meta.embeddingDim, chunkConfig: DEFAULT_CHUNK_CONFIG },
+        documents: docs as SerializedDocument[],
+      });
+    });
+    this.p2p.start();
+    return this.p2p;
+  }
+
+  setShared(collectionSlug: string, shared: boolean): Collection {
+    this.mustGetCollection(collectionSlug);
+    this.storage.setShared(collectionSlug, shared);
+    return this.mustGetCollection(collectionSlug);
+  }
+
+  listPeers(): Peer[] {
+    return this.storage.listPeers();
+  }
+
+  /** Documentos por content_hash, serializados con vectores (endpoint /p2p/.../docs). */
+  serializeDocsByHashes(collectionSlug: string, hashes: string[]): SerializedDocument[] {
+    const col = this.storage.getCollection(collectionSlug);
+    if (!col?.shared) return [];
+    const out: SerializedDocument[] = [];
+    for (const h of hashes) {
+      const id = this.storage.getDocumentIdByHash(col.id, h);
+      if (id) out.push(this.serializeDocument(id));
+    }
+    return out;
+  }
+
   close(): void {
+    this.p2p?.stop();
     this.storage.close();
   }
 }

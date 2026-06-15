@@ -3,7 +3,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 // ── Tipos espejo de la API ──
 type PublishPolicy = 'none' | 'manual' | 'on_ready';
 type QueryMode = 'hybrid' | 'vector' | 'keyword';
-interface Collection { id: string; slug: string; name: string; embeddingModel: string; embeddingDim: number; createdAt: string; publishPolicy: PublishPolicy; targetId?: string; lastPublishedAt?: string }
+interface Collection { id: string; slug: string; name: string; embeddingModel: string; embeddingDim: number; createdAt: string; publishPolicy: PublishPolicy; targetId?: string; lastPublishedAt?: string; shared: boolean }
+interface Peer { peerId: string; name: string; url: string; status: string; lastSeen?: string }
+interface CatalogEntry { slug: string; name: string; embeddingModel: string; embeddingDim: number; docCount: number }
+interface NetworkInfo { enabled: boolean; peerId: string | null; peers: Peer[]; catalog: CatalogEntry[] }
 interface Doc { id: string; filename: string; sourceType: string; status: string; chunkCount?: number; createdAt: string }
 interface Job { id: string; status: string; progress: number; stage?: string; error?: string; result?: Record<string, unknown>; payload?: { filename?: string } }
 interface QueryHit { text: string; score: number; headingPath: string; filename: string }
@@ -44,6 +47,7 @@ export function App() {
         <h1>⚒ RAGForge</h1>
         <span className="muted sm">RAGs locales · una API por colección para tus agentes</span>
       </header>
+      <NetworkPanel />
       <div className="columns wide">
         <section>
           <h2>Colecciones</h2>
@@ -128,7 +132,10 @@ function Detail({ collection }: { collection: Collection }) {
       onDragLeave={() => setDrag(false)}
       onDrop={(e) => { e.preventDefault(); setDrag(false); upload(e.dataTransfer.files); }}
     >
-      <h2>{collection.name}</h2>
+      <div className="row" style={{ justifyContent: 'space-between' }}>
+        <h2>{collection.name}</h2>
+        <SharedToggle collection={collection} />
+      </div>
       <ApiPanel slug={collection.slug} />
       <DistributionPanel collection={collection} />
 
@@ -179,6 +186,64 @@ function ApiPanel({ slug }: { slug: string }) {
       <code className="endpoint">POST {url}</code>
       <pre onClick={() => navigator.clipboard?.writeText(curl)} title="Click para copiar">{curl}</pre>
     </div>
+  );
+}
+
+/** Estado de la red P2P: peers y catálogo compartido en la VPN. */
+function NetworkPanel() {
+  const [net, setNet] = useState<NetworkInfo | null>(null);
+  useEffect(() => {
+    const load = () => api<NetworkInfo>('/network').then(setNet).catch(() => {});
+    load();
+    const t = setInterval(load, 4000);
+    return () => clearInterval(t);
+  }, []);
+  if (!net) return null;
+  if (!net.enabled) {
+    return <details className="net"><summary>Red P2P — desactivada</summary>
+      <p className="muted sm">Define <code>RAGFORGE_NETWORK_KEY</code> (secreto de red compartido) y arranca con <code>RAGFORGE_PEERS</code> apuntando a tus colegas en la VPN para formar la malla.</p>
+    </details>;
+  }
+  const online = net.peers.filter((p) => p.status === 'online');
+  return (
+    <details className="net" open>
+      <summary>Red P2P <span className="pill">{online.length} en línea</span></summary>
+      <p className="muted sm">peerId <code>{net.peerId}</code></p>
+      <div className="netcols">
+        <div>
+          <strong className="sm">Peers</strong>
+          <ul className="list">
+            {net.peers.map((p) => (
+              <li key={p.peerId}><span className={p.status === 'online' ? 'dot on' : 'dot'} /> <strong>{p.name}</strong> <code>{p.url}</code></li>
+            ))}
+            {net.peers.length === 0 && <li className="muted sm">Sin peers todavía.</li>}
+          </ul>
+        </div>
+        <div>
+          <strong className="sm">Catálogo en la red</strong>
+          <ul className="list">
+            {net.catalog.map((c) => <li key={c.slug}><strong>{c.name}</strong> <span className="muted sm">{c.docCount} docs</span></li>)}
+            {net.catalog.length === 0 && <li className="muted sm">Ninguna colección compartida visible.</li>}
+          </ul>
+        </div>
+      </div>
+    </details>
+  );
+}
+
+/** Toggle para compartir una colección en la red P2P. */
+function SharedToggle({ collection }: { collection: Collection }) {
+  const [shared, setShared] = useState(collection.shared);
+  const toggle = async () => {
+    const next = !shared;
+    setShared(next);
+    try { await api(`/collections/${collection.slug}/shared`, { method: 'PUT', body: JSON.stringify({ shared: next }) }); }
+    catch { setShared(!next); }
+  };
+  return (
+    <label className="check" title="Compartir esta colección en la red P2P">
+      <input type="checkbox" checked={shared} onChange={toggle} /> compartir en red
+    </label>
   );
 }
 

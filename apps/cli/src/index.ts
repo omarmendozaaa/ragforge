@@ -35,6 +35,21 @@ program
     const app = await createServer(rag);
     await app.listen({ port: Number(opts.port), host: '0.0.0.0' });
     console.log(`RAGForge escuchando en http://localhost:${opts.port} (modelo: ${rag.provider.model})`);
+
+    // Red P2P: se activa solo si hay secreto de red configurado.
+    const networkKey = process.env.RAGFORGE_NETWORK_KEY;
+    if (networkKey) {
+      const selfUrl = process.env.RAGFORGE_SELF_URL ?? `http://localhost:${opts.port}`;
+      const seeds = (process.env.RAGFORGE_PEERS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+      const net = rag.startP2P({
+        name: process.env.RAGFORGE_PEER_NAME ?? `peer-${opts.port}`,
+        selfUrl,
+        networkKey,
+        keyPath: join(ragforgeHome(), 'peer.key'),
+        seeds,
+      });
+      console.log(`Red P2P activa — peerId ${net.peerId}, self ${selfUrl}, semillas: ${seeds.length || 'ninguna'}`);
+    }
   });
 
 program

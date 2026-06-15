@@ -1,6 +1,6 @@
 # RAGForge — Resumen de proyecto (handoff a Claude Code)
 
-Fecha: 2026-06-12. Estado: **Fase 3 completada y verificada** (sobre el modelo simplificado sin tenants/keys de la Fase 2). Añade: retrieval híbrido (FTS5 + vector con RRF), servidor MCP (stdio + Streamable HTTP) y distribución selectiva entre instancias RAGForge. Las **colecciones** son la entidad de primer nivel (ej: BBVA HOST, APX, CELLS), cada una expone su API REST y vía MCP, sin autenticación. Siguiente: Fase 4 (Postgres/pgvector, reranker, OCR, watch de carpetas).
+Fecha: 2026-06-12. Estado: **Fase 4 (Red P2P) completada y verificada**. Sobre el modelo sin tenants/keys, los peers en una VPN forman una malla P2P para compartir RAGs sin cloud: identidad ed25519, gossip de membresía (introducer), sync grow-only bidireccional por content_hash con vectores ya calculados, y HMAC de secreto de red. Acumula todo lo previo: parsers docx/xlsx, jobs, retrieval híbrido (FTS5+RRF), MCP (stdio+HTTP), distribución. Las colecciones siguen siendo la entidad de primer nivel. Siguiente: Fase 5 (Postgres/pgvector, reranker, OCR, watch de carpetas).
 Documento de arquitectura completo: `../arquitectura-rag-multitenant.md` (carpeta padre) — OJO: ese doc describe el diseño multitenant original que ya NO aplica (ver §3 para el modelo vigente).
 
 ## 1. Qué es
@@ -133,7 +133,20 @@ Comandos de referencia: `npm run build` · `npm run smoke` · `node apps/cli/dis
 
 - **Fase 3 (HECHA)**: retrieval híbrido FTS5+RRF, MCP server (stdio + Streamable HTTP), distribución selectiva entre instancias RAGForge.
 
-### Fase 4 (REDEFINIDA por el usuario, 2026-06-12): Red P2P de RAGs en VPN
+### Fase 4 (HECHA, 2026-06-12): Red P2P de RAGs en VPN
+
+Implementado y verificado con 3 nodos (`scripts/test-p2p.mjs`) y demo de 2 instancias en la UI:
+- Identidad ed25519 en `~/.ragforge/peer.key` (`peerId`=sha256 pubkey); `packages/core/src/p2p/identity.ts`.
+- Esquema v5: tabla `peers` + columna `shared` en collections.
+- Motor `packages/core/src/p2p/network.ts`: gossip bidireccional vía `POST /p2p/hello` (cada lado hace `ingestHello` del otro → descubrimiento transitivo), y `syncShared` que por cada colección compartida y modelo compatible hace pull grow-only (`manifest` → diff por hash → `docs` con vectores base64 → `importCollection`). Tick cada 30s.
+- Endpoints `/p2p/*` en el server, todos tras HMAC del secreto de red (`verifyRequest`); raw body conservado con un content-type parser para firmar/verificar el JSON exacto. Sin `RAGFORGE_NETWORK_KEY` el plano P2P responde 404 (deshabilitado, no abierto).
+- CLI: `ragforge start` activa P2P si hay `RAGFORGE_NETWORK_KEY`; env `RAGFORGE_PEERS` (semillas), `RAGFORGE_SELF_URL`, `RAGFORGE_PEER_NAME`.
+- UI: panel "Red P2P" (peers online/offline + catálogo de la red) y toggle "compartir en red" por colección.
+- Verificado: gossip transitivo (C descubre a B vía A), sync bidireccional (A recibe doc aportado por C), HMAC inválido→401, y en vivo dos instancias se descubren y A sincroniza un doc de B.
+
+Diseño de referencia abajo (decisiones tomadas):
+
+### Diseño Red P2P (referencia)
 
 Objetivo: que los colaboradores —ya conectados por una **VPN**— compartan colecciones (RAGs) entre sí **sin servidor cloud**, formando una malla P2P. Evolución natural de la distribución selectiva de la Fase 3: de *push a un target* a *sincronización entre pares*.
 
@@ -153,7 +166,7 @@ Decisiones tomadas (2026-06-12): (a) **bidireccional grow-only**, borrados local
 
 Reutiliza directamente de Fase 3: `content_hash`, `getDocumentExport`/`importCollection` (vectores base64), validación de modelo+dim, JobQueue, patrón `/hashes`+`/import`.
 
-### Fase 5 (backlog técnico, antes "Fase 4")
+### Fase 5 (siguiente — backlog técnico)
 
 Adapter Postgres/pgvector completo (incl. target de distribución `postgres`, hoy bloqueado en el core), reranker opcional (bge-reranker), OCR (tesseract.js), watch de carpetas, webhooks.
 

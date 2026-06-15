@@ -6,7 +6,7 @@ import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { buildMcpServer } from '@ragforge/mcp';
-import type { ImportPayload, QueryMode, RagForge } from '@ragforge/core';
+import { verifyRequest, type ImportPayload, type QueryMode, type RagForge } from '@ragforge/core';
 
 /**
  * API REST — las colecciones son la entidad de primer nivel y cada una expone
@@ -36,9 +36,21 @@ import type { ImportPayload, QueryMode, RagForge } from '@ragforge/core';
  * La UI web (build de packages/web) se sirve estática desde ./public.
  */
 export async function createServer(rag: RagForge): Promise<FastifyInstance> {
-  // bodyLimit alto: los payloads de /import traen documentos con vectores en base64.
+  // bodyLimit alto: los payloads de /import y /p2p traen documentos con vectores en base64.
   const app = Fastify({ logger: true, bodyLimit: 256 * 1024 * 1024 });
   await app.register(multipart, { limits: { fileSize: 200 * 1024 * 1024 } });
+
+  // Conserva el JSON crudo (lo necesita la verificación HMAC del plano P2P).
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    (req as { rawBody?: string }).rawBody = body as string;
+    try {
+      done(null, body ? JSON.parse(body as string) : {});
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
+
+  const networkKey = process.env.RAGFORGE_NETWORK_KEY ?? '';
 
   // UI estática (si existe el build de packages/web)
   const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -155,6 +167,43 @@ export async function createServer(rag: RagForge): Promise<FastifyInstance> {
     }
   });
 
+  // ── Red P2P (autenticada con HMAC del secreto de red) ──
+  function p2pOk(req: { method: string; url: string; headers: Record<string, unknown>; rawBody?: string }, reply: { code: (n: number) => { send: (b: unknown) => unknown } }): boolean {
+    if (!networkKey || !rag.p2p) { reply.code(404).send({ error: 'P2P deshabilitado' }); return false; }
+    const path = req.url.split('?')[0];
+    const body = req.method === 'GET' ? '' : (req.rawBody ?? '');
+    const sig = String(req.headers['x-ragforge-sig'] ?? '');
+    if (!verifyRequest(networkKey, req.method, path, body, sig)) {
+      reply.code(401).send({ error: 'firma P2P inválida' });
+      return false;
+    }
+    return true;
+  }
+
+  app.post('/p2p/hello', async (req, reply) => {
+    if (!p2pOk(req as never, reply as never)) return;
+    rag.p2p!.ingestHello(req.body as never); // aprendo del que saluda
+    return rag.p2p!.helloInfo();
+  });
+
+  app.get('/p2p/catalog', async (req, reply) => {
+    if (!p2pOk(req as never, reply as never)) return;
+    return rag.p2p!.catalog();
+  });
+
+  app.get('/p2p/collections/:slug/manifest', async (req, reply) => {
+    if (!p2pOk(req as never, reply as never)) return;
+    const { slug } = req.params as { slug: string };
+    return rag.listDocumentHashes(slug);
+  });
+
+  app.post('/p2p/collections/:slug/docs', async (req, reply) => {
+    if (!p2pOk(req as never, reply as never)) return;
+    const { slug } = req.params as { slug: string };
+    const { hashes } = (req.body ?? {}) as { hashes?: string[] };
+    return rag.serializeDocsByHashes(slug, Array.isArray(hashes) ? hashes : []);
+  });
+
   // ── Distribución: endpoints del lado RECEPTOR (push incremental) ──
   app.get('/api/v1/collections/:slug/hashes', async (req) => {
     const { slug } = req.params as { slug: string };
@@ -211,6 +260,24 @@ export async function createServer(rag: RagForge): Promise<FastifyInstance> {
       return reply.code(202).send({ job: rag.publishCollection(slug) });
     } catch (err) {
       return reply.code(422).send({ error: (err as Error).message });
+    }
+  });
+
+  // ── Gestión local de la red P2P (UI) ──
+  app.get('/api/v1/network', async () => ({
+    enabled: !!networkKey && !!rag.p2p,
+    peerId: rag.p2p?.peerId ?? null,
+    peers: rag.listPeers(),
+    catalog: rag.p2p?.catalog() ?? [],
+  }));
+
+  app.put('/api/v1/collections/:slug/shared', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    const { shared } = (req.body ?? {}) as { shared?: boolean };
+    try {
+      return rag.setShared(slug, !!shared);
+    } catch (err) {
+      return reply.code(404).send({ error: (err as Error).message });
     }
   });
 
