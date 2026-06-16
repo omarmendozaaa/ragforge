@@ -10,7 +10,8 @@
   "scripts": {
     "build": "npm run build -w @ragforge/core && npm run build -w @ragforge/mcp && npm run build -w @ragforge/server && npm run build -w ragforge-cli && npm run build -w @ragforge/web",
     "start": "node apps/cli/dist/index.js start",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "test:p2p:docker": "node docker/run-p2p-test.mjs"
   },
   "engines": {
     "node": ">=20"

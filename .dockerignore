@@ -1,0 +1,13 @@
+# Se reconstruyen dentro de la imagen
+**/node_modules
+**/dist
+packages/server/public
+# Datos locales y artefactos
+*.db
+*.db-wal
+*.db-shm
+.ragforge
+.git
+.gitignore
+# La UI web no hace falta para el harness P2P
+packages/web

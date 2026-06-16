@@ -1,0 +1,58 @@
+# Harness P2P: 3 peers RAGForge en una red bridge que simula la VPN.
+# Cada peer se resuelve por su nombre de servicio (peer-a/b/c). El descubrimiento
+# es transitivo: A no tiene semillas; B y C solo conocen a A y descubren al resto
+# por gossip (introducer). Embeddings 'fake' → sin descargar modelo, determinista.
+#
+#   docker compose -f docker/docker-compose.yml up -d --build
+#   node docker/run-p2p-test.mjs          # batería de pruebas
+#   docker compose -f docker/docker-compose.yml down -v
+name: ragforge-p2p
+
+x-peer: &peer
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  image: ragforge-p2p:test
+  restart: unless-stopped
+  networks: [vpn]
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://localhost:7331/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 5s
+    timeout: 3s
+    retries: 24
+
+x-peer-env: &peer-env
+  RAGFORGE_EMBEDDINGS: fake
+  RAGFORGE_NETWORK_KEY: ${RAGFORGE_NETWORK_KEY:-clave-prueba-p2p}
+  RAGFORGE_GOSSIP_MS: "3000"
+
+services:
+  peer-a:
+    <<: *peer
+    environment:
+      <<: *peer-env
+      RAGFORGE_PEER_NAME: peer-a
+      RAGFORGE_SELF_URL: http://peer-a:7331
+    ports: ["7331:7331"]
+
+  peer-b:
+    <<: *peer
+    environment:
+      <<: *peer-env
+      RAGFORGE_PEER_NAME: peer-b
+      RAGFORGE_SELF_URL: http://peer-b:7331
+      RAGFORGE_PEERS: http://peer-a:7331
+    ports: ["7332:7331"]
+
+  peer-c:
+    <<: *peer
+    environment:
+      <<: *peer-env
+      RAGFORGE_PEER_NAME: peer-c
+      RAGFORGE_SELF_URL: http://peer-c:7331
+      RAGFORGE_PEERS: http://peer-a:7331
+    ports: ["7333:7331"]
+
+networks:
+  vpn:
+    driver: bridge
