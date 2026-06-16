@@ -2,16 +2,14 @@ import type {
   ChunkDraft,
   Collection,
   ChunkConfig,
-  DistributionTarget,
   DocumentRecord,
   JobRecord,
   Peer,
-  PublishPolicy,
   QueryResult,
   StdDocument,
 } from '../types.js';
 
-/** Documento exportable para publicación: todo lo necesario para que el destino NO re-vectorice. */
+/** Documento exportable para sincronización P2P: todo lo necesario para que el receptor NO re-vectorice. */
 export interface DocumentExport {
   sourceType: string;
   filename: string;
@@ -74,16 +72,9 @@ export interface StorageAdapter {
   /** Búsqueda por palabra clave (FTS5/BM25) dentro de una colección. */
   keywordQuery(collection: Collection, query: string, k: number): QueryResult[];
 
-  // ── Distribución selectiva ──
-  createTarget(input: { name: string; kind: DistributionTarget['kind']; dsn: string }): DistributionTarget;
-  listTargets(): DistributionTarget[];
-  getTarget(id: string): DistributionTarget | undefined;
-  deleteTarget(id: string): boolean;
-  setCollectionDistribution(slug: string, policy: PublishPolicy, targetId: string | null): boolean;
-  setLastPublished(slug: string, when: string): void;
-  /** content_hash de cada documento ready de la colección (para push incremental). */
+  /** content_hash de cada documento ready de la colección (para sync P2P incremental). */
   listDocumentHashes(collectionId: string): string[];
-  /** Documento completo con chunks y vectores ya calculados (para exportar al destino). */
+  /** Documento completo con chunks y vectores ya calculados (para enviar a un peer). */
   getDocumentExport(documentId: string): DocumentExport | undefined;
   /** Documento por content_hash (pull P2P). */
   getDocumentIdByHash(collectionId: string, contentHash: string): string | undefined;

@@ -7,12 +7,10 @@ import type {
   ChunkConfig,
   ChunkDraft,
   Collection,
-  DistributionTarget,
   DocumentRecord,
   JobRecord,
   JobStatus,
   Peer,
-  PublishPolicy,
   QueryResult,
   StdDocument,
 } from '../../types.js';
@@ -27,9 +25,6 @@ interface CollectionRow {
   embedding_dim: number;
   chunk_config: string;
   created_at: string;
-  publish_policy: string;
-  target_id: string | null;
-  last_published_at: string | null;
   shared: number;
 }
 
@@ -89,6 +84,18 @@ export class SqliteStorage implements StorageAdapter {
     if (version < 3) this.migrateV3();
     if (version < 4) this.migrateV4();
     if (version < 5) this.migrateV5();
+    if (version < 6) this.migrateV6();
+  }
+
+  /** Fase 4: la distribución push (targets/publish_policy) se retira; la compartición es vía red P2P. */
+  private migrateV6(): void {
+    this.db.transaction(() => {
+      this.db.exec('DROP TABLE IF EXISTS distribution_targets;');
+      for (const col of ['publish_policy', 'target_id', 'last_published_at']) {
+        if (this.hasColumn('collections', col)) this.db.exec(`ALTER TABLE collections DROP COLUMN ${col};`);
+      }
+    })();
+    this.db.pragma('user_version = 6');
   }
 
   /** Fase 4: red P2P — tabla peers + flag shared por colección. */
@@ -310,7 +317,6 @@ export class SqliteStorage implements StorageAdapter {
       embeddingDim: input.embeddingDim,
       chunkConfig: input.chunkConfig,
       createdAt,
-      publishPolicy: 'none',
       shared: false,
     };
   }
@@ -345,9 +351,6 @@ export class SqliteStorage implements StorageAdapter {
       embeddingDim: row.embedding_dim,
       chunkConfig: JSON.parse(row.chunk_config) as ChunkConfig,
       createdAt: row.created_at,
-      publishPolicy: (row.publish_policy ?? 'none') as PublishPolicy,
-      targetId: row.target_id ?? undefined,
-      lastPublishedAt: row.last_published_at ?? undefined,
       shared: !!row.shared,
     };
   }
@@ -549,47 +552,7 @@ export class SqliteStorage implements StorageAdapter {
     }));
   }
 
-  // ── Distribución selectiva ─────────────────────────────────────
-
-  createTarget(input: { name: string; kind: DistributionTarget['kind']; dsn: string }): DistributionTarget {
-    const id = newId();
-    const createdAt = new Date().toISOString();
-    this.db
-      .prepare('INSERT INTO distribution_targets(id, name, kind, dsn, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, input.name, input.kind, input.dsn, createdAt);
-    return { id, name: input.name, kind: input.kind, dsn: input.dsn, createdAt };
-  }
-
-  listTargets(): DistributionTarget[] {
-    return (this.db.prepare('SELECT * FROM distribution_targets ORDER BY created_at').all() as {
-      id: string; name: string; kind: string; dsn: string; created_at: string;
-    }[]).map((r) => ({ id: r.id, name: r.name, kind: r.kind as DistributionTarget['kind'], dsn: r.dsn, createdAt: r.created_at }));
-  }
-
-  getTarget(id: string): DistributionTarget | undefined {
-    const r = this.db.prepare('SELECT * FROM distribution_targets WHERE id = ?').get(id) as
-      | { id: string; name: string; kind: string; dsn: string; created_at: string }
-      | undefined;
-    return r ? { id: r.id, name: r.name, kind: r.kind as DistributionTarget['kind'], dsn: r.dsn, createdAt: r.created_at } : undefined;
-  }
-
-  deleteTarget(id: string): boolean {
-    // las colecciones que apuntaban aquí vuelven a 'none'
-    this.db.prepare("UPDATE collections SET target_id = NULL, publish_policy = 'none' WHERE target_id = ?").run(id);
-    return this.db.prepare('DELETE FROM distribution_targets WHERE id = ?').run(id).changes > 0;
-  }
-
-  setCollectionDistribution(slug: string, policy: PublishPolicy, targetId: string | null): boolean {
-    return (
-      this.db
-        .prepare('UPDATE collections SET publish_policy = ?, target_id = ? WHERE slug = ?')
-        .run(policy, targetId, slug).changes > 0
-    );
-  }
-
-  setLastPublished(slug: string, when: string): void {
-    this.db.prepare('UPDATE collections SET last_published_at = ? WHERE slug = ?').run(when, slug);
-  }
+  // ── Sincronización P2P ─────────────────────────────────────────
 
   listDocumentHashes(collectionId: string): string[] {
     return (

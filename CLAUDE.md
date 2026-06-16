@@ -1,13 +1,13 @@
 # RAGForge — Resumen de proyecto (handoff a Claude Code)
 
-Fecha: 2026-06-12. Estado: **Fase 4 (Red P2P) completada y verificada**. Sobre el modelo sin tenants/keys, los peers en una VPN forman una malla P2P para compartir RAGs sin cloud: identidad ed25519, gossip de membresía (introducer), sync grow-only bidireccional por content_hash con vectores ya calculados, y HMAC de secreto de red. Acumula todo lo previo: parsers docx/xlsx, jobs, retrieval híbrido (FTS5+RRF), MCP (stdio+HTTP), distribución. Las colecciones siguen siendo la entidad de primer nivel. Siguiente: Fase 5 (Postgres/pgvector, reranker, OCR, watch de carpetas).
+Fecha: 2026-06-12. Estado: **Fase 4 (Red P2P) completada y verificada**. Sobre el modelo sin tenants/keys, los peers en una VPN forman una malla P2P para compartir RAGs sin cloud: identidad ed25519, gossip de membresía (introducer), sync grow-only bidireccional por content_hash con vectores ya calculados, y HMAC de secreto de red. La **antigua distribución push de la Fase 3 (targets + publish_policy) fue retirada** (esquema v6): la compartición es ahora exclusivamente vía P2P (marcar colección como `shared`). Acumula: parsers docx/xlsx, jobs, retrieval híbrido (FTS5+RRF), MCP (stdio+HTTP). Las colecciones siguen siendo la entidad de primer nivel. Siguiente: Fase 5 (Postgres/pgvector, reranker, OCR, watch de carpetas).
 Documento de arquitectura completo: `../arquitectura-rag-multitenant.md` (carpeta padre) — OJO: ese doc describe el diseño multitenant original que ya NO aplica (ver §3 para el modelo vigente).
 
 ## 1. Qué es
 
 Componente local multiplataforma (Windows/Linux/macOS) para crear y administrar RAGs (colecciones) y exponerlos a agentes vía API REST (MCP en fase 3). Todo corre en local: parsing, vectorización (modelos Hugging Face vía transformers.js/ONNX, sin Python), búsqueda y API. **Sin tenants ni API keys**: un proceso = un conjunto de colecciones locales; cada colección es un RAG con su propio endpoint de consulta.
 
-Concepto clave de distribución (decisión del usuario, NO olvidar): **no es un esquema master(cloud)/slave(local)**. El conocimiento se construye y vectoriza en local; cada colección decide por política si se **publica** a una BD externa conectable (push incremental con vectores ya calculados) o si permanece solo local. Default: `none` (nunca sale de la máquina). Lo local es siempre la fuente de verdad.
+Concepto clave de distribución (decisión del usuario, NO olvidar): **no es un esquema master(cloud)/slave(local)**. El conocimiento se construye y vectoriza en local; la compartición es **exclusivamente vía la red P2P** (Fase 4): cada colección decide si se marca como `shared` y se sincroniza con los peers de la VPN, o permanece solo local (default). Lo local es siempre la fuente de verdad. La antigua distribución push a "targets" (Fase 3) fue **retirada** en favor del P2P.
 
 Decisión de diseño del usuario (2026-06-12, NO olvidar): **se descartó la multitenancy y las API keys**. La idea es tener colecciones nombradas (BBVA HOST, BBVA APX, BBVA CELLS) donde cada una almacena archivos y expone una API REST de consulta para la comunicación multiagente. Nada de tenants, nada de llaves al iniciar.
 
@@ -28,14 +28,15 @@ packages/core/      dominio puro, sin HTTP. Usable como librería embebida.
   src/embeddings/hf-local.ts   transformers.js, default Xenova/multilingual-e5-small (384d, q8)
   src/jobs.ts                  JobQueue: cola FIFO in-process serializada, estado en tabla jobs
   src/retrieval/hybrid.ts      rrfFuse: Reciprocal Rank Fusion (K=60) de rankings vector+keyword
-  src/index.ts                 facade RagForge: createCollection/ingest/query(mode)/getJob + distribución (targets, publish, import)
+  src/index.ts                 facade RagForge: createCollection/ingest/query(mode)/getJob + P2P (startP2P, setShared, importCollection)
+  src/p2p/                      identity.ts (ed25519 + HMAC), network.ts (gossip + sync grow-only)
 packages/mcp/       servidor MCP sobre el core (@modelcontextprotocol/sdk):
   src/index.ts                 buildMcpServer: tools rag_list_collections, rag_query (mode), rag_get_document
   src/stdio.ts                 runStdio: transporte stdio para clientes MCP (Claude Desktop/Cowork)
 packages/server/    Fastify SIN auth: rutas /api/v1/collections/*, 202+job en ingesta, POST /mcp (Streamable HTTP),
-                    endpoints de distribución (targets/publish/hashes/import), sirve la UI estática desde ./public
+                    endpoints /p2p/* (HMAC) y /network para la red P2P, sirve la UI estática desde ./public
 packages/web/       SPA React+Vite (sin Tailwind, CSS propio): SIN login. Lista de colecciones, panel de API por colección,
-                    panel de Distribución (targets+policy+publicar), drag&drop con progreso, playground con selector de modo
+                    panel "Red P2P" (peers+catálogo) y toggle "compartir en red", drag&drop con progreso, playground con selector de modo
 apps/cli/           bin `ragforge`: start | mcp | collections | create | ingest | query
 scripts/smoke.mjs        e2e sin red (provider fake): pipeline + varias colecciones independientes + jobs
 scripts/test-parsers.mjs parsers docx/xlsx + idioma con archivos generados al vuelo
@@ -131,16 +132,17 @@ Comandos de referencia: `npm run build` · `npm run smoke` · `node apps/cli/dis
 
 ## 6. Siguientes pasos (roadmap)
 
-- **Fase 3 (HECHA)**: retrieval híbrido FTS5+RRF, MCP server (stdio + Streamable HTTP), distribución selectiva entre instancias RAGForge.
+- **Fase 3 (HECHA)**: retrieval híbrido FTS5+RRF, MCP server (stdio + Streamable HTTP). (La distribución push de esta fase fue retirada en Fase 4: ver migración v6; la compartición es vía P2P.)
 
 ### Fase 4 (HECHA, 2026-06-12): Red P2P de RAGs en VPN
 
 Implementado y verificado con 3 nodos (`scripts/test-p2p.mjs`) y demo de 2 instancias en la UI:
 - Identidad ed25519 en `~/.ragforge/peer.key` (`peerId`=sha256 pubkey); `packages/core/src/p2p/identity.ts`.
-- Esquema v5: tabla `peers` + columna `shared` en collections.
+- Esquema v5: tabla `peers` + columna `shared` en collections. **v6**: retira la distribución push (dropea `distribution_targets` y las columnas `publish_policy/target_id/last_published_at`); la compartición pasa a ser solo P2P. Verificada sobre la BD real (esquema queda limpio, colecciones conservadas).
 - Motor `packages/core/src/p2p/network.ts`: gossip bidireccional vía `POST /p2p/hello` (cada lado hace `ingestHello` del otro → descubrimiento transitivo), y `syncShared` que por cada colección compartida y modelo compatible hace pull grow-only (`manifest` → diff por hash → `docs` con vectores base64 → `importCollection`). Tick cada 30s.
 - Endpoints `/p2p/*` en el server, todos tras HMAC del secreto de red (`verifyRequest`); raw body conservado con un content-type parser para firmar/verificar el JSON exacto. Sin `RAGFORGE_NETWORK_KEY` el plano P2P responde 404 (deshabilitado, no abierto).
-- CLI: `ragforge start` activa P2P si hay `RAGFORGE_NETWORK_KEY`; env `RAGFORGE_PEERS` (semillas), `RAGFORGE_SELF_URL`, `RAGFORGE_PEER_NAME`.
+- CLI: `ragforge start` activa P2P si hay `RAGFORGE_NETWORK_KEY`; env `RAGFORGE_PEERS` (semillas), `RAGFORGE_SELF_URL`, `RAGFORGE_PEER_NAME`, `RAGFORGE_GOSSIP_MS` (intervalo gossip+sync, default 30s; se baja en pruebas).
+- Harness Docker en `docker/` (`npm run test:p2p:docker`): 3 peers en una red bridge (VPN simulada), descubrimiento transitivo por gossip y sync grow-only bidireccional verificados entre contenedores reales. Dockerfile sin la UI web (solo core+mcp+server+cli), embeddings fake. Ver `docker/README.md`.
 - UI: panel "Red P2P" (peers online/offline + catálogo de la red) y toggle "compartir en red" por colección.
 - Verificado: gossip transitivo (C descubre a B vía A), sync bidireccional (A recibe doc aportado por C), HMAC inválido→401, y en vivo dos instancias se descubren y A sincroniza un doc de B.
 

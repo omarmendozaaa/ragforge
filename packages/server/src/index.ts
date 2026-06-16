@@ -6,7 +6,7 @@ import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { buildMcpServer } from '@ragforge/mcp';
-import { verifyRequest, type ImportPayload, type QueryMode, type RagForge } from '@ragforge/core';
+import { verifyRequest, type QueryMode, type RagForge } from '@ragforge/core';
 
 /**
  * API REST — las colecciones son la entidad de primer nivel y cada una expone
@@ -26,12 +26,8 @@ import { verifyRequest, type ImportPayload, type QueryMode, type RagForge } from
  *   GET    /api/v1/jobs/:id
  *   GET    /api/v1/jobs
  *
- *   Distribución selectiva (fase 3):
- *   GET/POST /api/v1/targets   ·   DELETE /api/v1/targets/:id
- *   PUT  /api/v1/collections/:slug/distribution   { policy, target_id }
- *   POST /api/v1/collections/:slug/publish        → 202 { job }
- *   GET  /api/v1/collections/:slug/hashes         (receptor)
- *   POST /api/v1/collections/:slug/import         (receptor; vectores ya calculados)
+ *   Red P2P (fase 4): GET /api/v1/network · PUT /api/v1/collections/:slug/shared
+ *   y endpoints /p2p/* (HMAC del secreto de red) para gossip y sync entre peers.
  *
  * La UI web (build de packages/web) se sirve estática desde ./public.
  */
@@ -202,65 +198,6 @@ export async function createServer(rag: RagForge): Promise<FastifyInstance> {
     const { slug } = req.params as { slug: string };
     const { hashes } = (req.body ?? {}) as { hashes?: string[] };
     return rag.serializeDocsByHashes(slug, Array.isArray(hashes) ? hashes : []);
-  });
-
-  // ── Distribución: endpoints del lado RECEPTOR (push incremental) ──
-  app.get('/api/v1/collections/:slug/hashes', async (req) => {
-    const { slug } = req.params as { slug: string };
-    return rag.listDocumentHashes(slug); // [] si no existe aún
-  });
-
-  app.post('/api/v1/collections/:slug/import', async (req, reply) => {
-    const payload = req.body as ImportPayload;
-    if (!payload?.collection || !Array.isArray(payload.documents)) {
-      return reply.code(400).send({ error: 'payload de import inválido' });
-    }
-    try {
-      return rag.importCollection(payload);
-    } catch (err) {
-      return reply.code(422).send({ error: (err as Error).message });
-    }
-  });
-
-  // ── Distribución: gestión local de targets y publicación ──
-  app.get('/api/v1/targets', async () => rag.listTargets());
-
-  app.post('/api/v1/targets', async (req, reply) => {
-    const { name, dsn } = (req.body ?? {}) as { name?: string; dsn?: string };
-    if (!name || !dsn) return reply.code(400).send({ error: "se requieren 'name' y 'dsn'" });
-    try {
-      return reply.code(201).send(rag.createTarget(name, dsn));
-    } catch (err) {
-      return reply.code(422).send({ error: (err as Error).message });
-    }
-  });
-
-  app.delete('/api/v1/targets/:id', async (req, reply) => {
-    const { id } = req.params as { id: string };
-    if (!rag.deleteTarget(id)) return reply.code(404).send({ error: 'target no encontrado' });
-    return { deleted: true };
-  });
-
-  app.put('/api/v1/collections/:slug/distribution', async (req, reply) => {
-    const { slug } = req.params as { slug: string };
-    const { policy, target_id } = (req.body ?? {}) as { policy?: string; target_id?: string | null };
-    if (!policy || !['none', 'manual', 'on_ready'].includes(policy)) {
-      return reply.code(400).send({ error: "policy debe ser 'none', 'manual' o 'on_ready'" });
-    }
-    try {
-      return rag.setDistribution(slug, policy as 'none' | 'manual' | 'on_ready', target_id ?? null);
-    } catch (err) {
-      return reply.code(422).send({ error: (err as Error).message });
-    }
-  });
-
-  app.post('/api/v1/collections/:slug/publish', async (req, reply) => {
-    const { slug } = req.params as { slug: string };
-    try {
-      return reply.code(202).send({ job: rag.publishCollection(slug) });
-    } catch (err) {
-      return reply.code(422).send({ error: (err as Error).message });
-    }
   });
 
   // ── Gestión local de la red P2P (UI) ──

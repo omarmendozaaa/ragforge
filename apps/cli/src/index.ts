@@ -47,6 +47,7 @@ program
         networkKey,
         keyPath: join(ragforgeHome(), 'peer.key'),
         seeds,
+        gossipIntervalMs: process.env.RAGFORGE_GOSSIP_MS ? Number(process.env.RAGFORGE_GOSSIP_MS) : undefined,
       });
       console.log(`Red P2P activa — peerId ${net.peerId}, self ${selfUrl}, semillas: ${seeds.length || 'ninguna'}`);
     }

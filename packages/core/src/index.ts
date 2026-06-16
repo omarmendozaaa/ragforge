@@ -12,11 +12,9 @@ import {
   type ChunkConfig,
   type ChunkDraft,
   type Collection,
-  type DistributionTarget,
   type DocumentRecord,
   type JobRecord,
   type Peer,
-  type PublishPolicy,
   type QueryMode,
   type QueryResult,
   type StdDocument,
@@ -43,6 +41,8 @@ export interface P2POptions {
   networkKey: string;
   keyPath: string;
   seeds?: string[];
+  /** Intervalo del ciclo gossip+sync en ms (default 30s). Bajar para pruebas. */
+  gossipIntervalMs?: number;
 }
 
 /** Documento serializado para viajar entre instancias (vectores en base64). */
@@ -150,9 +150,7 @@ export class RagForge {
   /** Ingesta síncrona (CLI, librería embebida). */
   async ingest(collectionSlug: string, input: IngestInput, onProgress?: IngestProgress): Promise<IngestResult> {
     const col = this.mustGetCollection(collectionSlug);
-    const result = await ingest(this.storage, this.provider, col, input, onProgress);
-    if (!result.deduplicated) this.maybeAutoPublish(col.slug);
-    return result;
+    return ingest(this.storage, this.provider, col, input, onProgress);
   }
 
   /** Ingesta asíncrona: encola un job y responde de inmediato (API REST → 202). */
@@ -160,19 +158,12 @@ export class RagForge {
     const col = this.mustGetCollection(collectionSlug); // valida antes de encolar
     return this.jobs.enqueue('ingest', { collection: col.slug, filename: input.filename }, async (report) => {
       const result = await ingest(this.storage, this.provider, col, input, report);
-      if (!result.deduplicated) this.maybeAutoPublish(col.slug);
       return {
         documentId: result.document.id,
         deduplicated: result.deduplicated,
         chunkCount: result.document.chunkCount,
       };
     });
-  }
-
-  /** Policy on_ready: tras cada ingesta nueva se encola una publicación. */
-  private maybeAutoPublish(slug: string): void {
-    const col = this.storage.getCollection(slug);
-    if (col?.publishPolicy === 'on_ready' && col.targetId) this.publishCollection(slug);
   }
 
   getJob(id: string): JobRecord | undefined {
@@ -220,86 +211,7 @@ export class RagForge {
     );
   }
 
-  // ── Distribución selectiva ─────────────────────────────────────
-
-  createTarget(name: string, dsn: string, kind: DistributionTarget['kind'] = 'ragforge-remote'): DistributionTarget {
-    if (kind === 'postgres') throw new Error("El target 'postgres' llega en fase 4; usa 'ragforge-remote'.");
-    return this.storage.createTarget({ name, kind, dsn: dsn.replace(/\/+$/, '') });
-  }
-
-  listTargets(): DistributionTarget[] {
-    return this.storage.listTargets();
-  }
-
-  deleteTarget(id: string): boolean {
-    return this.storage.deleteTarget(id);
-  }
-
-  /** Configura la política de publicación de una colección. */
-  setDistribution(collectionSlug: string, policy: PublishPolicy, targetId: string | null): Collection {
-    this.mustGetCollection(collectionSlug);
-    if (policy !== 'none') {
-      if (!targetId) throw new Error("las policies 'manual' y 'on_ready' requieren un target");
-      if (!this.storage.getTarget(targetId)) throw new Error('target no encontrado');
-    }
-    this.storage.setCollectionDistribution(collectionSlug, policy, policy === 'none' ? null : targetId);
-    return this.mustGetCollection(collectionSlug);
-  }
-
-  /**
-   * Publica la colección a su target (job asíncrono): push incremental por
-   * content_hash con los vectores ya calculados — el destino no re-vectoriza.
-   * Lo local es siempre la fuente de verdad; el destino es un canal de distribución.
-   */
-  publishCollection(collectionSlug: string): JobRecord {
-    const col = this.mustGetCollection(collectionSlug);
-    if (!col.targetId) throw new Error(`La colección '${collectionSlug}' no tiene target de distribución.`);
-    const target = this.storage.getTarget(col.targetId);
-    if (!target) throw new Error('target no encontrado');
-
-    return this.jobs.enqueue('publish', { collection: col.slug, target: target.name }, async (report) => {
-      report(0.05, 'consultando destino');
-      const remoteHashes = new Set<string>(
-        await fetch(`${target.dsn}/api/v1/collections/${col.slug}/hashes`)
-          .then((r) => (r.ok ? (r.json() as Promise<string[]>) : []))
-          .catch(() => {
-            throw new Error(`destino inaccesible: ${target.dsn}`);
-          }),
-      );
-
-      const docs = this.storage.listDocuments(col.id).filter((d) => !remoteHashes.has(d.contentHash));
-      const payloadMeta = {
-        name: col.name,
-        slug: col.slug,
-        embeddingModel: col.embeddingModel,
-        embeddingDim: col.embeddingDim,
-        chunkConfig: col.chunkConfig,
-      };
-
-      // Envío por lotes para no armar payloads gigantes
-      const BATCH = 10;
-      let sent = 0;
-      for (let i = 0; i < docs.length || i === 0; i += BATCH) {
-        const batch = docs.slice(i, i + BATCH).map((d) => this.serializeDocument(d.id));
-        const res = await fetch(`${target.dsn}/api/v1/collections/${col.slug}/import`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ collection: payloadMeta, documents: batch } satisfies ImportPayload),
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(`import falló (${res.status}): ${body.error ?? 'sin detalle'}`);
-        }
-        sent += batch.length;
-        if (docs.length > 0) report(0.1 + 0.85 * (sent / docs.length), `enviando ${sent}/${docs.length}`);
-        if (docs.length === 0) break; // lote vacío: solo asegura que la colección exista en el destino
-      }
-
-      const when = new Date().toISOString();
-      this.storage.setLastPublished(col.slug, when);
-      return { sent, skipped: remoteHashes.size, target: target.name, publishedAt: when };
-    });
-  }
+  // ── Serialización para sincronización P2P ──────────────────────
 
   private serializeDocument(documentId: string): SerializedDocument {
     const exp = this.storage.getDocumentExport(documentId);
@@ -374,6 +286,7 @@ export class RagForge {
       selfUrl: opts.selfUrl.replace(/\/+$/, ''),
       networkKey: opts.networkKey,
       seeds: opts.seeds ?? [],
+      gossipIntervalMs: opts.gossipIntervalMs,
     };
     this.p2p = new P2PNetwork(this.storage, cfg, (slug, meta, docs) => {
       this.importCollection({

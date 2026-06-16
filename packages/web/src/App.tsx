@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 // ── Tipos espejo de la API ──
-type PublishPolicy = 'none' | 'manual' | 'on_ready';
 type QueryMode = 'hybrid' | 'vector' | 'keyword';
-interface Collection { id: string; slug: string; name: string; embeddingModel: string; embeddingDim: number; createdAt: string; publishPolicy: PublishPolicy; targetId?: string; lastPublishedAt?: string; shared: boolean }
+interface Collection { id: string; slug: string; name: string; embeddingModel: string; embeddingDim: number; createdAt: string; shared: boolean }
 interface Peer { peerId: string; name: string; url: string; status: string; lastSeen?: string }
 interface CatalogEntry { slug: string; name: string; embeddingModel: string; embeddingDim: number; docCount: number }
 interface NetworkInfo { enabled: boolean; peerId: string | null; peers: Peer[]; catalog: CatalogEntry[] }
 interface Doc { id: string; filename: string; sourceType: string; status: string; chunkCount?: number; createdAt: string }
 interface Job { id: string; status: string; progress: number; stage?: string; error?: string; result?: Record<string, unknown>; payload?: { filename?: string } }
 interface QueryHit { text: string; score: number; headingPath: string; filename: string }
-interface Target { id: string; name: string; kind: string; dsn: string }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
@@ -137,7 +135,6 @@ function Detail({ collection }: { collection: Collection }) {
         <SharedToggle collection={collection} />
       </div>
       <ApiPanel slug={collection.slug} />
-      <DistributionPanel collection={collection} />
 
       <h3>Documentos</h3>
       <div className="row">
@@ -244,92 +241,6 @@ function SharedToggle({ collection }: { collection: Collection }) {
     <label className="check" title="Compartir esta colección en la red P2P">
       <input type="checkbox" checked={shared} onChange={toggle} /> compartir en red
     </label>
-  );
-}
-
-/** Distribución selectiva: targets globales + política de publicación de esta colección. */
-function DistributionPanel({ collection }: { collection: Collection }) {
-  const [targets, setTargets] = useState<Target[]>([]);
-  const [policy, setPolicy] = useState<PublishPolicy>(collection.publishPolicy);
-  const [targetId, setTargetId] = useState<string>(collection.targetId ?? '');
-  const [job, setJob] = useState<Job | null>(null);
-  const [error, setError] = useState('');
-  const [tName, setTName] = useState('');
-  const [tDsn, setTDsn] = useState('');
-  const pollRef = useRef<number | null>(null);
-
-  const loadTargets = useCallback(() => { api<Target[]>('/targets').then(setTargets).catch(() => {}); }, []);
-  useEffect(loadTargets, [loadTargets]);
-
-  // poll del job de publicación
-  useEffect(() => {
-    if (!job || job.status === 'done' || job.status === 'failed') { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; } return; }
-    if (pollRef.current) return;
-    pollRef.current = window.setInterval(async () => {
-      try { setJob(await api<Job>(`/jobs/${job.id}`)); } catch { /* ignore */ }
-    }, 500);
-    return () => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; } };
-  }, [job]);
-
-  const saveDistribution = async (nextPolicy: PublishPolicy, nextTarget: string) => {
-    setPolicy(nextPolicy); setTargetId(nextTarget);
-    try {
-      await api(`/collections/${collection.slug}/distribution`, {
-        method: 'PUT', body: JSON.stringify({ policy: nextPolicy, target_id: nextPolicy === 'none' ? null : nextTarget || null }),
-      });
-      setError('');
-    } catch (e) { setError((e as Error).message); }
-  };
-
-  const createTarget = async () => {
-    if (!tName.trim() || !tDsn.trim()) return;
-    try { await api('/targets', { method: 'POST', body: JSON.stringify({ name: tName, dsn: tDsn }) }); setTName(''); setTDsn(''); loadTargets(); }
-    catch (e) { setError((e as Error).message); }
-  };
-
-  const publish = async () => {
-    try {
-      const res = await api<{ job: Job }>(`/collections/${collection.slug}/publish`, { method: 'POST' });
-      setJob(res.job); setError('');
-    } catch (e) { setError((e as Error).message); }
-  };
-
-  return (
-    <details className="dist">
-      <summary>Distribución {policy !== 'none' && <span className="pill">{policy}</span>}</summary>
-      <p className="muted sm">Publica esta colección a otra instancia RAGForge (con los vectores ya calculados; el destino no re-vectoriza). Lo local es siempre la fuente de verdad.</p>
-      <div className="row">
-        <label className="muted sm">Política</label>
-        <select value={policy} onChange={(e) => saveDistribution(e.target.value as PublishPolicy, targetId)}>
-          <option value="none">none — no sale de la máquina</option>
-          <option value="manual">manual — publico a mano</option>
-          <option value="on_ready">on_ready — al terminar cada ingesta</option>
-        </select>
-        {policy !== 'none' && (
-          <select value={targetId} onChange={(e) => saveDistribution(policy, e.target.value)}>
-            <option value="">— elige destino —</option>
-            {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select>
-        )}
-        {policy !== 'none' && targetId && <button onClick={publish}>Publicar ahora</button>}
-      </div>
-      {job && (
-        <div className={job.status === 'failed' ? 'job failed' : 'job'}>
-          <span className="sm">publicación</span>
-          {job.status === 'failed'
-            ? <span className="error">{job.error}</span>
-            : job.status === 'done'
-              ? <span className="muted sm">enviados {String(job.result?.sent ?? 0)} · ya presentes {String(job.result?.skipped ?? 0)}</span>
-              : <><progress value={job.progress} max={1} /><span className="muted sm">{job.stage}</span></>}
-        </div>
-      )}
-      <div className="row">
-        <input placeholder="Nombre destino" value={tName} onChange={(e) => setTName(e.target.value)} />
-        <input placeholder="http://otra-maquina:7331" value={tDsn} onChange={(e) => setTDsn(e.target.value)} />
-        <button onClick={createTarget}>+ destino</button>
-      </div>
-      {error && <p className="error">{error}</p>}
-    </details>
   );
 }
 

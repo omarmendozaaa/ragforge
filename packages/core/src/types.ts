@@ -50,9 +50,6 @@ export interface ChunkConfig {
 
 export const DEFAULT_CHUNK_CONFIG: ChunkConfig = { maxTokens: 450, overlapTokens: 60 };
 
-/** Política de publicación de una colección hacia su target de distribución. */
-export type PublishPolicy = 'none' | 'manual' | 'on_ready';
-
 export interface Collection {
   id: string;
   slug: string;
@@ -61,11 +58,7 @@ export interface Collection {
   embeddingDim: number;
   chunkConfig: ChunkConfig;
   createdAt: string;
-  /** 'none' (default): la colección jamás sale de la máquina. */
-  publishPolicy: PublishPolicy;
-  targetId?: string;
-  lastPublishedAt?: string;
-  /** true = visible y sincronizable en la red P2P. */
+  /** true = visible y sincronizable en la red P2P. La compartición es exclusivamente vía red P2P. */
   shared: boolean;
 }
 
@@ -76,16 +69,6 @@ export interface Peer {
   url: string;
   lastSeen?: string;
   status: 'online' | 'offline' | 'unknown';
-}
-
-/** Destino de publicación: otra instancia RAGForge (kind 'postgres' llega en fase 4). */
-export interface DistributionTarget {
-  id: string;
-  name: string;
-  kind: 'ragforge-remote' | 'postgres';
-  /** URL base de la instancia remota (http://host:7331) o DSN postgres. */
-  dsn: string;
-  createdAt: string;
 }
 
 /** Modo de retrieval: híbrido (vector + keyword fusionados con RRF) es el default. */
